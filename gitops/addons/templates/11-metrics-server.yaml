@@ -1,0 +1,17 @@
+# Wave 1: resource metrics for HPA and `kubectl top`.
+{{ include "addon.meta" (dict "root" $ "wave" "1" "name" "metrics-server") }}
+spec:
+  project: platform
+  destination:
+    name: {{ .Values.cluster.name }}
+    namespace: kube-system
+  source:
+    repoURL: https://kubernetes-sigs.github.io/metrics-server/
+    chart: metrics-server
+    targetRevision: {{ .Values.charts.metricsServer }}
+    helm:
+      valuesObject:
+        resources:
+          requests: { cpu: 25m, memory: 64Mi }
+          limits: { memory: 128Mi }
+  {{- include "addon.syncPolicy" list | nindent 2 }}

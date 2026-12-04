@@ -1,0 +1,111 @@
+# Pull request checks: static analysis (no AWS), GitOps tests, then read-only plans.
+name: ci
+
+on:
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+  id-token: write
+  pull-requests: write
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  terraform-static:
+    name: terraform lint & security
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.17.2
+
+      - name: terraform fmt
+        run: terraform fmt -check -recursive -diff
+
+      - name: terraform validate
+        run: |
+          for d in bootstrap terraform/hub-cluster terraform/hub-argocd terraform/spoke; do
+            echo "::group::$d"
+            terraform -chdir="$d" init -backend=false -input=false
+            terraform -chdir="$d" validate
+            echo "::endgroup::"
+          done
+
+      - uses: terraform-linters/setup-tflint@v4
+      - name: tflint
+        run: |
+          tflint --init
+          tflint --recursive --format compact
+
+      - name: checkov
+        uses: bridgecrewio/checkov-action@v12
+        with:
+          directory: .
+          framework: terraform,github_actions
+          skip_path: .terraform
+          download_external_modules: false
+          soft_fail_on: LOW
+          #  CKV_TF_1   registry modules pinned to exact versions (no commit hashes on the registry)
+          #  CKV_GHA_7  destroy.yml needs its confirm input
+          skip_check: CKV_TF_1,CKV_GHA_7
+
+      - name: actionlint
+        run: |
+          bash <(curl -sSfL https://raw.githubusercontent.com/rhysd/actionlint/v1.7.7/scripts/download-actionlint.bash) 1.7.7
+          ./actionlint -color
+
+  gitops:
+    name: gitops tests & schemas
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: azure/setup-helm@v4
+        with:
+          version: v3.19.0
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: pytest (generators, projects, waves, overlays)
+        run: |
+          pip install -r tests/requirements.txt
+          pytest -q tests
+
+      - name: kubeconform (rendered manifests, incl. Argo CD CRDs)
+        run: |
+          curl -sSfL https://github.com/yannh/kubeconform/releases/download/v0.7.0/kubeconform-linux-amd64.tar.gz | tar xz kubeconform
+          mkdir -p rendered
+          for r in ap-south-1 us-east-1; do kubectl kustomize "gitops/apps/ecommerce/overlays/$r" > "rendered/ecommerce-$r.yaml"; done
+          helm template addons gitops/addons --set monitoring=true > rendered/addons.yaml
+          cp gitops/root/*.yaml gitops/addons/manifests/storage/*.yaml rendered/
+          ./kubeconform -strict -summary -kubernetes-version 1.35.0 \
+            -schema-location default \
+            -schema-location 'https://raw.githubusercontent.com/datreeio/CRDs-catalog/main/{{.Group}}/{{.ResourceKind}}_{{.ResourceAPIVersion}}.json' \
+            rendered/
+
+  plan:
+    needs: [terraform-static, gitops]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { stack: hub-cluster, instance: hub-cluster }
+          - { stack: hub-argocd, instance: hub-argocd }
+          - { stack: spoke, instance: spoke-use1 }
+    uses: ./.github/workflows/_terraform.yml
+    with:
+      stack: ${{ matrix.stack }}
+      instance: ${{ matrix.instance }}
+    secrets:
+      SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
+      ADMIN_CIDRS: ${{ secrets.ADMIN_CIDRS }}

@@ -1,0 +1,42 @@
+# One add-ons app-of-apps per registered cluster. The cluster generator reads the
+# Argo CD cluster Secrets; a new cluster (new Secret) gets its add-ons automatically.
+apiVersion: argoproj.io/v1alpha1
+kind: ApplicationSet
+metadata:
+  name: cluster-addons
+  namespace: argocd
+spec:
+  goTemplate: true
+  goTemplateOptions: ["missingkey=error"]
+  generators:
+    - clusters:
+        selector:
+          matchLabels:
+            env: dev
+  template:
+    metadata:
+      name: "{{.name}}-addons"
+      labels:
+        mcgitops/cluster: "{{.name}}"
+        mcgitops/layer: addons
+    spec:
+      project: platform
+      destination:
+        name: in-cluster
+        namespace: argocd
+      source:
+        repoURL: https://github.com/vinaysinghhata5-oss/multicluster-gitops.git
+        targetRevision: main
+        path: gitops/addons
+        helm:
+          valuesObject:
+            cluster:
+              name: "{{.name}}"
+              awsName: '{{index .metadata.annotations "cluster_name"}}'
+              region: '{{index .metadata.annotations "aws_region"}}'
+              vpcId: '{{index .metadata.annotations "vpc_id"}}'
+            monitoring: '{{default "false" (index .metadata.labels "monitoring")}}'
+      syncPolicy:
+        automated:
+          prune: true
+          selfHeal: true

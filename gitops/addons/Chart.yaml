@@ -1,0 +1,8 @@
+apiVersion: v2
+name: cluster-addons
+description: >-
+  Per-cluster add-ons app-of-apps. The cluster-addons ApplicationSet renders this
+  chart once per registered cluster; it emits one child Application per add-on,
+  ordered by sync waves.
+type: application
+version: 0.1.0

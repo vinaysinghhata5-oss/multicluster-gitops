@@ -1,0 +1,182 @@
+# Reusable: plan one stack instance, then (optionally) apply the exact saved plan
+# behind the GitHub Environment gate.
+#   plan  job -> read-only role (vars.AWS_PLAN_ROLE_ARN)
+#   apply job -> environment-scoped role (vars.AWS_APPLY_ROLE_ARN); the OIDC
+#                `environment:<env>` claim exists only inside that Environment.
+name: _terraform
+
+on:
+  workflow_call:
+    inputs:
+      environment:
+        type: string
+        default: dev
+      stack:
+        description: hub-cluster | hub-argocd | spoke
+        type: string
+        required: true
+      instance:
+        description: tfvars/state name (e.g. spoke-use1). Defaults to the stack name.
+        type: string
+        default: ""
+      apply:
+        type: boolean
+        default: false
+    secrets:
+      SLACK_BOT_TOKEN:
+        required: false
+      ADMIN_CIDRS:
+        required: false
+
+permissions:
+  contents: read
+  id-token: write
+  pull-requests: write
+
+env:
+  TF_VERSION: 1.17.2
+  TF_IN_AUTOMATION: "true"
+  TF_INPUT: "false"
+  AWS_REGION: us-east-1 # credentials/state region; each stack sets its own provider region
+  STACK_DIR: terraform/${{ inputs.stack }}
+  INSTANCE: ${{ inputs.instance || inputs.stack }}
+  TF_VAR_plan_role_arn: ${{ vars.AWS_PLAN_ROLE_ARN }}
+  TF_VAR_cluster_admin_arns: ${{ vars.EKS_ADMIN_ARNS || '[]' }}
+  # Undeclared TF_VAR_* are ignored, so each stack picks up only what it declares.
+  TF_VAR_slack_bot_token: ${{ secrets.SLACK_BOT_TOKEN }}
+  TF_VAR_admin_cidrs: ${{ secrets.ADMIN_CIDRS || '[]' }}
+
+jobs:
+  plan:
+    name: plan (${{ inputs.instance || inputs.stack }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      changes: ${{ steps.plan.outputs.changes }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: aws-actions/configure-aws-credentials@v5
+        with:
+          role-to-assume: ${{ vars.AWS_PLAN_ROLE_ARN }}
+          role-session-name: gha-plan-${{ github.run_id }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      # hub-argocd and spokes talk to the hub API; before the hub exists there is nothing to plan.
+      - name: Check hub exists
+        id: precheck
+        if: inputs.stack != 'hub-cluster'
+        run: |
+          if ! aws eks describe-cluster --region ap-south-1 --name mcgitops-hub >/dev/null 2>&1; then
+            echo "::notice::Hub cluster not found; skipping ${INSTANCE} plan."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: hashicorp/setup-terraform@v3
+        if: steps.precheck.outputs.skip != 'true'
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+          terraform_wrapper: false
+
+      - name: terraform init
+        if: steps.precheck.outputs.skip != 'true'
+        run: >
+          terraform -chdir="$STACK_DIR" init
+          -backend-config="../../envs/${{ inputs.environment }}/backend.hcl"
+          -backend-config="bucket=${{ vars.TF_STATE_BUCKET }}"
+          -backend-config="key=${{ inputs.environment }}/${INSTANCE}.tfstate"
+
+      - name: terraform plan
+        id: plan
+        if: steps.precheck.outputs.skip != 'true'
+        run: |
+          set +e
+          terraform -chdir="$STACK_DIR" plan -var-file="../../envs/${{ inputs.environment }}/${INSTANCE}.tfvars" \
+            -lock-timeout=5m -detailed-exitcode -out=tfplan
+          code=$?
+          set -e
+          if [ "$code" -eq 1 ]; then exit 1; fi
+          echo "changes=$([ "$code" -eq 2 ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+          terraform -chdir="$STACK_DIR" show -no-color tfplan > plan.txt
+          summary=$(grep -E '^Plan:|^No changes' plan.txt || echo "No changes.")
+          echo "summary=$summary" >> "$GITHUB_OUTPUT"
+          {
+            echo "### ${INSTANCE}: $summary"
+            echo '<details><summary>Full plan</summary>'
+            echo; echo '```hcl'; head -c 60000 plan.txt; echo; echo '```'
+            echo '</details>'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Comment plan on PR
+        if: github.event_name == 'pull_request' && steps.precheck.outputs.skip != 'true'
+        uses: actions/github-script@v7
+        env:
+          SUMMARY: ${{ steps.plan.outputs.summary }}
+        with:
+          script: |
+            const fs = require('fs');
+            const inst = process.env.INSTANCE;
+            const marker = `<!-- tfplan:${inst} -->`;
+            const plan = fs.readFileSync('plan.txt', 'utf8');
+            const body = `${marker}
+            #### Terraform plan: \`${inst}\`
+            **${process.env.SUMMARY}**
+            <details><summary>Show plan</summary>
+
+            \`\`\`hcl
+            ${plan.length > 60000 ? plan.slice(0, 60000) + '\n... truncated, see job summary' : plan}
+            \`\`\`
+            </details>`;
+            const { data: comments } = await github.rest.issues.listComments({ ...context.repo, issue_number: context.issue.number });
+            const old = comments.find(c => c.body.includes(marker));
+            if (old) {
+              await github.rest.issues.updateComment({ ...context.repo, comment_id: old.id, body });
+            } else {
+              await github.rest.issues.createComment({ ...context.repo, issue_number: context.issue.number, body });
+            }
+
+      - name: Upload plan
+        if: inputs.apply && steps.plan.outputs.changes == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: tfplan-${{ inputs.environment }}-${{ inputs.instance || inputs.stack }}
+          path: ${{ env.STACK_DIR }}/tfplan
+          retention-days: 1 # saved plans hold sensitive values (Slack token) in plaintext
+
+  apply:
+    name: apply (${{ inputs.instance || inputs.stack }})
+    needs: plan
+    if: inputs.apply && needs.plan.outputs.changes == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    environment: ${{ inputs.environment }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: aws-actions/configure-aws-credentials@v5
+        with:
+          role-to-assume: ${{ vars.AWS_APPLY_ROLE_ARN }}
+          role-session-name: gha-apply-${{ github.run_id }}
+          aws-region: ${{ env.AWS_REGION }}
+          role-duration-seconds: 3600
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+          terraform_wrapper: false
+
+      - name: terraform init
+        run: >
+          terraform -chdir="$STACK_DIR" init
+          -backend-config="../../envs/${{ inputs.environment }}/backend.hcl"
+          -backend-config="bucket=${{ vars.TF_STATE_BUCKET }}"
+          -backend-config="key=${{ inputs.environment }}/${INSTANCE}.tfstate"
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: tfplan-${{ inputs.environment }}-${{ inputs.instance || inputs.stack }}
+          path: ${{ env.STACK_DIR }}
+
+      # Apply exactly what was planned; a stale plan is refused.
+      - name: terraform apply
+        run: terraform -chdir="$STACK_DIR" apply -lock-timeout=5m tfplan

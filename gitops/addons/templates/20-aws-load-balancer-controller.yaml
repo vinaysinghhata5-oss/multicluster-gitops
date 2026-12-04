@@ -1,0 +1,39 @@
+# Wave 2: Ingress -> ALB. Per-cluster values come from the cluster Secret
+# annotations (the IAM side, a Pod Identity association, is in Terraform).
+{{ include "addon.meta" (dict "root" $ "wave" "2" "name" "aws-lbc") }}
+spec:
+  project: platform
+  destination:
+    name: {{ .Values.cluster.name }}
+    namespace: kube-system
+  source:
+    repoURL: https://aws.github.io/eks-charts
+    chart: aws-load-balancer-controller
+    targetRevision: {{ .Values.charts.awsLoadBalancerController }}
+    helm:
+      releaseName: aws-load-balancer-controller
+      valuesObject:
+        clusterName: {{ .Values.cluster.awsName }}
+        region: {{ .Values.cluster.region }}
+        vpcId: {{ .Values.cluster.vpcId }}   # IMDS hop limit 1: pods can't discover it
+        replicaCount: 1
+        serviceAccount:
+          create: true
+          name: aws-load-balancer-controller
+        resources:
+          requests: { cpu: 50m, memory: 128Mi }
+          limits: { memory: 256Mi }
+  # RespectIgnoreDifferences: a sync triggered by anything else must not re-render the
+  # webhook cert while keeping the old caBundle (that mismatch breaks the webhook).
+  {{- include "addon.syncPolicy" (list "RespectIgnoreDifferences=true") | nindent 2 }}
+  # The chart's webhook TLS secret is regenerated on every render; don't flag it as drift.
+  ignoreDifferences:
+    - group: admissionregistration.k8s.io
+      kind: MutatingWebhookConfiguration
+      jqPathExpressions: [".webhooks[]?.clientConfig.caBundle"]
+    - group: admissionregistration.k8s.io
+      kind: ValidatingWebhookConfiguration
+      jqPathExpressions: [".webhooks[]?.clientConfig.caBundle"]
+    - kind: Secret
+      name: aws-load-balancer-tls
+      jsonPointers: ["/data"]

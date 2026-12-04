@@ -1,0 +1,25 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+# Selected by the ecommerce ApplicationSet from the cluster's "region" label.
+namespace: ecommerce-dev
+resources:
+  - namespace.yaml
+  - ../../base
+commonAnnotations:
+  mcgitops/region: ap-south-1
+images:
+  - name: ecommerce-api
+    newName: docker.io/vinay9838/ecommerce-api
+    newTag: sha-d6762bd
+  - name: ecommerce-frontend
+    newName: docker.io/vinay9838/ecommerce-frontend
+    newTag: sha-d6762bd
+patches:
+  # Hub capacity is shared with Argo CD (4 vCPU, quota-capped): smaller HPA ceiling.
+  - target:
+      kind: HorizontalPodAutoscaler
+      name: api
+    patch: |-
+      - op: replace
+        path: /spec/maxReplicas
+        value: 4
