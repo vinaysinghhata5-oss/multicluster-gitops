@@ -1,0 +1,13 @@
+# Wave 0: CRDs first, on EVERY cluster. Workloads ship ServiceMonitor/PrometheusRule
+# objects, and those must apply even where no Prometheus runs (the hub).
+{{ include "addon.meta" (dict "root" $ "wave" "0" "name" "prometheus-crds") }}
+spec:
+  project: platform
+  destination:
+    name: {{ .Values.cluster.name }}
+    namespace: kube-system
+  source:
+    repoURL: https://prometheus-community.github.io/helm-charts
+    chart: prometheus-operator-crds
+    targetRevision: {{ .Values.charts.prometheusOperatorCrds }}
+  {{- include "addon.syncPolicy" list | nindent 2 }}

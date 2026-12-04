@@ -1,0 +1,12 @@
+# Wave 1: default gp3 StorageClass (the EBS CSI driver itself is an EKS managed add-on).
+{{ include "addon.meta" (dict "root" $ "wave" "1" "name" "storage") }}
+spec:
+  project: platform
+  destination:
+    name: {{ .Values.cluster.name }}
+    namespace: kube-system   # StorageClass is cluster-scoped; namespace only satisfies the project
+  source:
+    repoURL: {{ .Values.repoURL }}
+    targetRevision: {{ .Values.revision }}
+    path: gitops/addons/manifests/storage
+  {{- include "addon.syncPolicy" list | nindent 2 }}

@@ -1,0 +1,44 @@
+# The e-commerce app on every cluster labelled workload/ecommerce=true, using the
+# overlay for that cluster's region (per-cluster config lives in Git, not here).
+apiVersion: argoproj.io/v1alpha1
+kind: ApplicationSet
+metadata:
+  name: ecommerce
+  namespace: argocd
+spec:
+  goTemplate: true
+  goTemplateOptions: ["missingkey=error"]
+  generators:
+    - clusters:
+        selector:
+          matchLabels:
+            workload/ecommerce: "true"
+  template:
+    metadata:
+      name: "{{.name}}-ecommerce"
+      labels:
+        mcgitops/cluster: "{{.name}}"
+        mcgitops/layer: workloads
+      # Deleting the Application deletes the workload (and, via the controller, its ALB).
+      finalizers:
+        - resources-finalizer.argocd.argoproj.io
+    spec:
+      project: workloads
+      destination:
+        name: "{{.name}}"
+        namespace: ecommerce-dev
+      source:
+        repoURL: https://github.com/vinaysinghhata5-oss/multicluster-gitops.git
+        targetRevision: main
+        path: 'gitops/apps/ecommerce/overlays/{{index .metadata.labels "region"}}'
+      syncPolicy:
+        automated:
+          prune: true
+          selfHeal: true
+        # Add-ons (LBC webhook, CRDs) may still be coming up on a fresh cluster.
+        retry:
+          limit: 10
+          backoff:
+            duration: 15s
+            factor: 2
+            maxDuration: 5m

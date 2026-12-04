@@ -1,0 +1,160 @@
+# Tear down everything except bootstrap/, in an order that leaves nothing behind:
+#   1. GitOps teardown through the hub: delete the ecommerce Applications so the
+#      load balancer controllers remove their ALBs and the EBS CSI driver its
+#      volumes, on EVERY cluster (CI cannot reach spoke APIs, Argo CD can).
+#   2. Freeze Argo CD (no app-of-apps / ApplicationSets regenerating apps).
+#   3. terraform destroy: spokes -> hub-argocd -> hub-cluster.
+#   4. Report anything left over.
+name: destroy
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: Type "destroy-dev" to delete both clusters
+        required: true
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: infra
+  cancel-in-progress: false
+
+env:
+  TF_VERSION: 1.17.2
+  TF_IN_AUTOMATION: "true"
+  TF_INPUT: "false"
+  HUB: mcgitops-hub
+  HUB_REGION: ap-south-1
+  REGIONS: "ap-south-1 us-east-1"
+  TF_VAR_plan_role_arn: ${{ vars.AWS_PLAN_ROLE_ARN }}
+  TF_VAR_cluster_admin_arns: ${{ vars.EKS_ADMIN_ARNS || '[]' }}
+  TF_VAR_admin_cidrs: ${{ secrets.ADMIN_CIDRS || '[]' }}
+  TF_VAR_slack_bot_token: ${{ secrets.SLACK_BOT_TOKEN }}
+
+jobs:
+  destroy:
+    if: inputs.confirm == 'destroy-dev'
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    environment: dev
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: aws-actions/configure-aws-credentials@v5
+        with:
+          role-to-assume: ${{ vars.AWS_APPLY_ROLE_ARN }}
+          role-session-name: gha-destroy-${{ github.run_id }}
+          aws-region: us-east-1
+          role-duration-seconds: 3600
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+          terraform_wrapper: false
+
+      - name: Connect to hub
+        id: hub
+        run: |
+          if aws eks describe-cluster --region "$HUB_REGION" --name "$HUB" >/dev/null 2>&1; then
+            aws eks update-kubeconfig --region "$HUB_REGION" --name "$HUB"
+            echo "up=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::Hub not found; skipping GitOps teardown."
+          fi
+
+      - name: 1. Delete workloads on every cluster (ALBs + EBS volumes)
+        if: steps.hub.outputs.up == 'true'
+        run: |
+          # Stop the root app re-creating the ApplicationSets (no finalizer: its children stay).
+          kubectl -n argocd delete application root --ignore-not-found --wait=true
+          # Deleting the ApplicationSet deletes its Applications; their finalizer makes
+          # Argo CD delete the workloads on each target cluster first.
+          kubectl -n argocd delete applicationset ecommerce --ignore-not-found
+          for _ in $(seq 1 60); do
+            left=$(kubectl -n argocd get applications -l mcgitops/layer=workloads -o name | wc -l)
+            [ "$left" -eq 0 ] && break
+            echo "waiting for $left workload app(s) to finish deleting..."; sleep 10
+          done
+          [ "$left" -eq 0 ] || { kubectl -n argocd get applications; echo "::error::workload apps did not delete"; exit 1; }
+
+      - name: 1b. Wait for controller-managed AWS resources to disappear
+        if: steps.hub.outputs.up == 'true'
+        run: |
+          count_leftovers() {
+            n=0
+            for r in $REGIONS; do
+              arns=$(aws elbv2 describe-load-balancers --region "$r" --query 'LoadBalancers[].LoadBalancerArn' --output text)
+              for a in $arns; do
+                if aws elbv2 describe-tags --region "$r" --resource-arns "$a" \
+                     --query "TagDescriptions[0].Tags[?Key=='elbv2.k8s.aws/cluster'].Value" --output text | grep -q '^mcgitops-'; then
+                  n=$((n+1))
+                fi
+              done
+              v=$(aws ec2 describe-volumes --region "$r" \
+                    --filters Name=tag:kubernetes.io/created-for/pvc/namespace,Values=ecommerce-dev \
+                    --query 'length(Volumes)' --output text)
+              n=$((n+v))
+            done
+            echo "$n"
+          }
+          for _ in $(seq 1 40); do
+            n=$(count_leftovers); [ "$n" -eq 0 ] && { echo "no ALBs/volumes left"; exit 0; }
+            echo "$n ALB(s)/volume(s) still deleting..."; sleep 15
+          done
+          echo "::error::ALBs or EBS volumes still present"; exit 1
+
+      - name: 2. Freeze Argo CD
+        if: steps.hub.outputs.up == 'true'
+        run: |
+          # Orphan cascade: add-ons keep running until their cluster is destroyed.
+          kubectl -n argocd delete applicationset --all --cascade=orphan --ignore-not-found
+          # Drop finalizers so the argocd namespace can terminate without the controller.
+          for app in $(kubectl -n argocd get applications -o name); do
+            kubectl -n argocd patch "$app" --type merge -p '{"metadata":{"finalizers":null}}'
+          done
+          kubectl -n argocd delete applications --all --wait=true
+
+      - name: 3. Destroy spokes
+        run: |
+          for spoke in spoke-use1; do
+            terraform -chdir=terraform/spoke init -reconfigure \
+              -backend-config=../../envs/dev/backend.hcl \
+              -backend-config="bucket=${{ vars.TF_STATE_BUCKET }}" \
+              -backend-config="key=dev/${spoke}.tfstate"
+            terraform -chdir=terraform/spoke destroy -auto-approve -lock-timeout=5m \
+              -var-file="../../envs/dev/${spoke}.tfvars"
+          done
+
+      - name: 4. Destroy hub Argo CD
+        if: steps.hub.outputs.up == 'true'
+        run: |
+          terraform -chdir=terraform/hub-argocd init \
+            -backend-config=../../envs/dev/backend.hcl \
+            -backend-config="bucket=${{ vars.TF_STATE_BUCKET }}" \
+            -backend-config="key=dev/hub-argocd.tfstate"
+          terraform -chdir=terraform/hub-argocd destroy -auto-approve -lock-timeout=5m \
+            -var-file=../../envs/dev/hub-argocd.tfvars
+
+      - name: 5. Destroy hub cluster
+        run: |
+          terraform -chdir=terraform/hub-cluster init \
+            -backend-config=../../envs/dev/backend.hcl \
+            -backend-config="bucket=${{ vars.TF_STATE_BUCKET }}" \
+            -backend-config="key=dev/hub-cluster.tfstate"
+          terraform -chdir=terraform/hub-cluster destroy -auto-approve -lock-timeout=5m \
+            -var-file=../../envs/dev/hub-cluster.tfvars
+
+      - name: 6. Leftover report
+        if: always()
+        run: |
+          for r in $REGIONS; do
+            echo "== $r"
+            aws eks list-clusters --region "$r" --query 'clusters' --output text
+            aws ec2 describe-vpcs --region "$r" --filters Name=tag:Project,Values=mcgitops --query 'Vpcs[].VpcId' --output text
+            aws ec2 describe-nat-gateways --region "$r" --filter Name=state,Values=available,pending --query 'NatGateways[].NatGatewayId' --output text
+            aws ec2 describe-addresses --region "$r" --query 'Addresses[].PublicIp' --output text
+            aws elbv2 describe-load-balancers --region "$r" --query 'LoadBalancers[].LoadBalancerName' --output text
+          done

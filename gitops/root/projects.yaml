@@ -1,0 +1,60 @@
+# AppProjects fence what each kind of Application may deploy, where.
+# The root app (project "default") only creates these, the ApplicationSets and
+# the per-cluster add-on app-of-apps.
+---
+apiVersion: argoproj.io/v1alpha1
+kind: AppProject
+metadata:
+  name: platform
+  namespace: argocd
+  annotations:
+    argocd.argoproj.io/sync-wave: "-1"   # projects before the ApplicationSets that use them
+spec:
+  description: Cluster add-ons (CRDs, controllers, storage, monitoring) on every cluster.
+  sourceRepos:
+    - https://github.com/vinaysinghhata5-oss/multicluster-gitops.git
+    - https://prometheus-community.github.io/helm-charts
+    - https://kubernetes-sigs.github.io/metrics-server/
+    - https://aws.github.io/eks-charts
+  destinations:
+    - name: in-cluster          # per-cluster add-on app-of-apps live on the hub
+      namespace: argocd
+    - name: "*"
+      namespace: kube-system
+    - name: "*"
+      namespace: monitoring
+  # Add-ons legitimately own cluster-scoped objects (CRDs, webhooks, ClusterRoles).
+  clusterResourceWhitelist:
+    - group: "*"
+      kind: "*"
+---
+apiVersion: argoproj.io/v1alpha1
+kind: AppProject
+metadata:
+  name: workloads
+  namespace: argocd
+  annotations:
+    argocd.argoproj.io/sync-wave: "-1"
+spec:
+  description: Business applications. Namespaced objects only, ecommerce-* namespaces only.
+  sourceRepos:
+    - https://github.com/vinaysinghhata5-oss/multicluster-gitops.git
+  destinations:
+    - name: "*"
+      namespace: ecommerce-*
+  # Only the app's own Namespace; no CRDs, ClusterRoles, webhooks or StorageClasses.
+  clusterResourceWhitelist:
+    - group: ""
+      kind: Namespace
+  orphanedResources:
+    warn: true
+  # Change freeze: no automated syncs to spokes 02:00-04:00 IST (20:30 UTC, 2h),
+  # e.g. a nightly batch window. A human can still sync manually (break-glass).
+  syncWindows:
+    - kind: deny
+      schedule: "30 20 * * *"
+      duration: 2h
+      timeZone: UTC
+      clusters:
+        - mcgitops-spoke-*
+      manualSync: true

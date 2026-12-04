@@ -1,0 +1,18 @@
+# Filled per cluster by gitops/root/appset-cluster-addons.yaml from the Argo CD
+# cluster Secret (labels/annotations). Defaults here are only for `helm template`.
+cluster:
+  name: in-cluster        # Argo CD cluster name (destination)
+  awsName: mcgitops-hub   # EKS cluster name
+  region: ap-south-1
+  vpcId: vpc-00000000
+monitoring: "false"       # cluster label monitoring=true turns the stack on
+
+repoURL: https://github.com/vinaysinghhata5-oss/multicluster-gitops.git
+revision: main
+
+# Pinned chart versions: bump through a PR, Argo CD rolls it to every cluster.
+charts:
+  prometheusOperatorCrds: 33.0.2   # operator v0.95.2 (matches kube-prometheus-stack 94.2.2)
+  metricsServer: 3.14.0
+  awsLoadBalancerController: 3.7.0
+  kubePrometheusStack: 94.2.2

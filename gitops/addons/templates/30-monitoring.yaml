@@ -1,0 +1,45 @@
+{{- if eq (toString .Values.monitoring) "true" }}
+# Wave 3: Prometheus + Grafana, only on clusters labelled monitoring=true.
+# Slim, ephemeral (emptyDir) storage: no EBS volumes to leak on teardown.
+{{ include "addon.meta" (dict "root" $ "wave" "3" "name" "monitoring") }}
+spec:
+  project: platform
+  destination:
+    name: {{ .Values.cluster.name }}
+    namespace: monitoring
+  source:
+    repoURL: https://prometheus-community.github.io/helm-charts
+    chart: kube-prometheus-stack
+    targetRevision: {{ .Values.charts.kubePrometheusStack }}
+    helm:
+      releaseName: kube-prometheus-stack
+      valuesObject:
+        crds:
+          enabled: false            # owned by the wave-0 prometheus-crds app
+        fullnameOverride: kps
+        alertmanager:
+          enabled: false            # alert routing is out of scope here
+        kubeControllerManager: { enabled: false }   # managed control plane: not scrapeable
+        kubeScheduler: { enabled: false }
+        kubeEtcd: { enabled: false }
+        kubeProxy: { enabled: false }
+        prometheus:
+          prometheusSpec:
+            retention: 2d
+            # Pick up ServiceMonitors/rules from every namespace, not just this release.
+            serviceMonitorSelectorNilUsesHelmValues: false
+            podMonitorSelectorNilUsesHelmValues: false
+            ruleSelectorNilUsesHelmValues: false
+            resources:
+              requests: { cpu: 100m, memory: 512Mi }
+              limits: { memory: 1Gi }
+        grafana:
+          adminPassword: null       # chart generates one into a Secret
+          resources:
+            requests: { cpu: 50m, memory: 256Mi }
+            limits: { memory: 512Mi }
+          sidecar:
+            dashboards:
+              searchNamespace: ALL
+  {{- include "addon.syncPolicy" list | nindent 2 }}
+{{- end }}

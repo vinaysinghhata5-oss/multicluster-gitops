@@ -1,0 +1,47 @@
+# Infra only: hub cluster -> Argo CD on the hub -> spokes (each self-registers).
+# Everything inside the clusters is then synced by Argo CD from gitops/;
+# changes under gitops/ never run this workflow.
+name: deploy
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "terraform/**"
+      - "envs/**"
+      - ".github/workflows/deploy.yml"
+      - ".github/workflows/_terraform.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+  pull-requests: write
+
+concurrency:
+  group: infra
+  cancel-in-progress: false # never cancel a running apply
+
+jobs:
+  hub-cluster:
+    uses: ./.github/workflows/_terraform.yml
+    with: { stack: hub-cluster, apply: true }
+
+  hub-argocd:
+    needs: hub-cluster
+    uses: ./.github/workflows/_terraform.yml
+    with: { stack: hub-argocd, apply: true }
+    secrets:
+      SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
+
+  # One job per spoke (add a matrix entry + envs/dev/<spoke>.tfvars for more).
+  spokes:
+    needs: hub-argocd
+    strategy:
+      fail-fast: false
+      matrix:
+        spoke: [spoke-use1]
+    uses: ./.github/workflows/_terraform.yml
+    with: { stack: spoke, instance: "${{ matrix.spoke }}", apply: true }
+    secrets:
+      ADMIN_CIDRS: ${{ secrets.ADMIN_CIDRS }}
