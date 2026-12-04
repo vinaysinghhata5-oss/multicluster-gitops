@@ -14,5 +14,6 @@ revision: main
 charts:
   prometheusOperatorCrds: 33.0.2   # operator v0.95.2 (matches kube-prometheus-stack 94.2.2)
   metricsServer: 3.14.0
+  certManager: v1.21.2
   awsLoadBalancerController: 3.7.0
   kubePrometheusStack: 94.2.2

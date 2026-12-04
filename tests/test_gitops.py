@@ -74,8 +74,8 @@ def test_freeze_window_keeps_break_glass_and_targets_spokes_only():
 def test_addons_waves_order_crds_before_controllers():
     waves = {d["metadata"]["name"]: int(d["metadata"]["annotations"]["argocd.argoproj.io/sync-wave"]) for d in render_addons()}
     assert waves["in-cluster-prometheus-crds"] == 0
-    assert waves["in-cluster-storage"] == waves["in-cluster-metrics-server"] == 1
-    assert waves["in-cluster-aws-lbc"] == 2
+    assert waves["in-cluster-storage"] == waves["in-cluster-metrics-server"] == waves["in-cluster-cert-manager"] == 1
+    assert waves["in-cluster-aws-lbc"] == 2  # after cert-manager, which issues its webhook cert
 
 
 def test_monitoring_only_when_labelled():
@@ -91,7 +91,15 @@ def test_lbc_gets_per_cluster_values():
     v = lbc["spec"]["source"]["helm"]["valuesObject"]
     assert (v["clusterName"], v["region"], v["vpcId"]) == ("mcgitops-spoke-use1", "us-east-1", "vpc-123")
     assert lbc["spec"]["destination"]["name"] == "mcgitops-spoke-use1"
-    assert "RespectIgnoreDifferences=true" in lbc["spec"]["syncPolicy"]["syncOptions"]
+    # Regression: helm-generated webhook certs drift between renders under GitOps.
+    assert v["enableCertManager"] is True
+    assert "ignoreDifferences" not in lbc["spec"]
+
+
+def test_platform_project_allows_every_addon_source():
+    repos = set(projects()["platform"]["spec"]["sourceRepos"])
+    for d in render_addons(monitoring="true"):
+        assert d["spec"]["source"]["repoURL"] in repos, d["metadata"]["name"]
 
 
 def test_every_addon_app_cascades_and_stays_in_platform_project():

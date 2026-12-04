@@ -16,6 +16,7 @@ spec:
     - https://prometheus-community.github.io/helm-charts
     - https://kubernetes-sigs.github.io/metrics-server/
     - https://aws.github.io/eks-charts
+    - https://charts.jetstack.io
   destinations:
     - name: in-cluster          # per-cluster add-on app-of-apps live on the hub
       namespace: argocd
@@ -23,6 +24,8 @@ spec:
       namespace: kube-system
     - name: "*"
       namespace: monitoring
+    - name: "*"
+      namespace: cert-manager
   # Add-ons legitimately own cluster-scoped objects (CRDs, webhooks, ClusterRoles).
   clusterResourceWhitelist:
     - group: "*"

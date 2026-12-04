@@ -1,0 +1,32 @@
+# Wave 1: cert-manager issues the AWS LBC webhook certificate inside the cluster and
+# injects the matching caBundle. Without it the LBC chart generates a random cert on
+# every render, so under GitOps the Secret and the webhook's caBundle can come from
+# different renders and every Ingress is rejected ("x509: unknown authority").
+{{ include "addon.meta" (dict "root" $ "wave" "1" "name" "cert-manager") }}
+spec:
+  project: platform
+  destination:
+    name: {{ .Values.cluster.name }}
+    namespace: cert-manager
+  source:
+    repoURL: https://charts.jetstack.io
+    chart: cert-manager
+    targetRevision: {{ .Values.charts.certManager }}
+    helm:
+      releaseName: cert-manager
+      valuesObject:
+        crds:
+          enabled: true
+          keep: true
+        resources:
+          requests: { cpu: 10m, memory: 64Mi }
+          limits: { memory: 128Mi }
+        webhook:
+          resources:
+            requests: { cpu: 10m, memory: 32Mi }
+            limits: { memory: 64Mi }
+        cainjector:
+          resources:
+            requests: { cpu: 10m, memory: 64Mi }
+            limits: { memory: 192Mi }
+  {{- include "addon.syncPolicy" list | nindent 2 }}
