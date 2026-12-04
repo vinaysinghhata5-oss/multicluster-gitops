@@ -1,0 +1,12 @@
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfplan
+tfplan*
+crash.log
+*.auto.tfvars
+!envs/**/*.tfvars
+.env
+*.pem
+kubeconfig*
+.DS_Store
